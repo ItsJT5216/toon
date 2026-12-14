@@ -7,7 +7,7 @@
 //   - search: TAAT accumulation, BM25 TF saturation (k1=1.5, b=0.75), entropy-aware IDF, tanh coverage bonus, Soft-AND final score, normalize_scores path, top_k slice
 //   - updateIndex: lazy entropy (dirty set), removes old doc first if chunk_id exists
 //   - removeFromIndex: decrements doc_freqs, prunes zero-freq terms from all caches, updates avg_doc_length
-//   - _computeParameters: alpha=max(0.5,min(1.5,avgdl/100)), beta=1/log(1+N) or 0.01, idf_max from idf_cache
+//   - _computeParameters: beta=1/log(1+N) or 0.01, idf_max from idf_cache
 //   - _computeTermEntropies: df<2 shortcut, empty posting shortcut, IDF-info, TF variance, blend_alpha, Shannon entropy via sigmoid-mapped dist, blended info
 //   - _flushDirtyEntropies: intersection of dirty set and query terms only
 //   - documentCount/vocabularySize getters, getStats rounds to 2/4 decimal places matching Python round()
@@ -20,7 +20,7 @@
  *
  * Successor to BMX (arXiv:2408.06643). Builds on BM25's proven TF saturation
  * curve with three innovations:
- *   1. Term-adaptive entropy-aware IDF (γt = IDFt / IDF_max)
+ *   1. Term-adaptive entropy-aware IDF (γt = β × IDFt / IDF_max; β = 1 below 150 average terms)
  *   2. Variance-blended informativeness (Shannon ↔ IDF, smooth transition)
  *   3. tanh Soft-AND coverage bonus (RankEvolve-inspired, anti-dominance)
  *
@@ -49,7 +49,6 @@ interface Chunk {
 
 export class BMXPlusIndex {
   // ── Public configuration ──
-  readonly alphaOverride: number | null;
   readonly betaOverride: number | null;
   readonly normalizeScores: boolean;
 
@@ -74,16 +73,13 @@ export class BMXPlusIndex {
   private _dirtyTerms: Set<string>;
 
   // ── Self-tuning parameters ──
-  private _alpha: number;
   private _beta: number;
   private _idfMax: number;
 
   constructor(
-    alphaOverride: number | null = null,
     betaOverride: number | null = null,
     normalizeScores: boolean = false
   ) {
-    this.alphaOverride = alphaOverride;
     this.betaOverride = betaOverride;
     this.normalizeScores = normalizeScores;
 
@@ -102,7 +98,6 @@ export class BMXPlusIndex {
     this._termInfo = new Map();
     this._dirtyTerms = new Set();
 
-    this._alpha = 1.0;
     this._beta = 0.01;
     this._idfMax = 1.0;
   }
@@ -130,12 +125,6 @@ export class BMXPlusIndex {
 
   private _computeParameters(): void {
     const N = this._totalDocs;
-    const avgdl = this._avgDocLength;
-
-    this._alpha =
-      this.alphaOverride !== null
-        ? this.alphaOverride
-        : Math.max(0.5, Math.min(1.5, avgdl / 100.0));
 
     this._beta =
       this.betaOverride !== null
@@ -368,6 +357,7 @@ export class BMXPlusIndex {
     const b = 0.75;
     const idfMax = this._idfMax;
     const avgdl = this._avgDocLength;
+    const beta = avgdl >= 150 ? this._beta : 1.0;
     const invIdfMax = idfMax > 0.0 ? 1.0 / idfMax : 1.0;
     const docLengths = this._docLengths;
     const postingLists = this._postingLists;
@@ -377,13 +367,10 @@ export class BMXPlusIndex {
 
     // Per-query informativeness weights
     const infoWeights = new Map<string, number>();
-    let infoTotal = 0.0;
     for (const t of uniqueQuery) {
       const v = termInfo.get(t) ?? 0.0;
       infoWeights.set(t, v);
-      infoTotal += v;
     }
-    // infoTotal is accumulated but not used beyond this point (matches Python)
 
     // TAAT accumulation — Python uses defaultdict(float)
     const scores = new Map<string, number>();
@@ -397,9 +384,8 @@ export class BMXPlusIndex {
       const idf = idfCache.get(term) ?? 0.0;
       const infoQi = infoWeights.get(term) ?? 0.0;
 
-      // Term-adaptive γt: rare terms get full entropy weight,
-      // common terms get none — corpus-size independent
-      const gammaT = idf * invIdfMax;
+      // Term-adaptive γt with corpus-size damping for long-document corpora.
+      const gammaT = beta * idf * invIdfMax;
       const infoXQ = gammaT * infoQi * qTf;
 
       if (idf <= 0.0) {
@@ -566,7 +552,6 @@ export class BMXPlusIndex {
       total_docs: this._totalDocs,
       vocabulary_size: this.vocabularySize,
       avg_doc_length: Math.round(this._avgDocLength * 100) / 100,
-      alpha: Math.round(this._alpha * 10000) / 10000,
       beta: Math.round(this._beta * 10000) / 10000,
       idf_max: Math.round(this._idfMax * 10000) / 10000,
     };
