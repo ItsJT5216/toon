@@ -133,13 +133,20 @@ relevance scoring in Stage 2 Phase 4.
 score(q, d) = Σₜ∈q [ eIDF(t) · tf_sat(t, d) · qtf(t) · softAND ]
 
 eIDF(t) = IDF(t) · (1 + γₜ · info(t))
-γₜ     = IDF(t) / IDF_max           (term-adaptive scaling)
+γₜ     = β × IDF(t) / IDF_max       (term-adaptive scaling)
+β      = 1                         if avgdl < 150
+         1 / ln(1 + N)             if avgdl ≥ 150   (N = indexed documents)
 info(t) = blend(shannon_info, idf_info, variance_weight)
 tf_sat  = tf·(k1+1) / (tf + k1·(1-b+b·dl/avgdl))
 ```
 
 **Key property:** Self-tuning. γₜ ensures rare terms get maximum entropy
-boost while common terms get minimal. No parameter tuning needed.
+boost while common terms get minimal. When indexed documents average fewer
+than 150 terms, β = 1 and scoring is the same as plain IDF(t) / IDF_max
+scaling. At 150 or more, β defaults to 1 / ln(1 + N), damping the entropy
+boost as the corpus grows. An explicit `beta_override` replaces that default
+and applies only at or above the 150-term threshold. No parameter tuning
+needed.
 
 **API:**
 ```python
